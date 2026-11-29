@@ -1,134 +1,195 @@
-// Boot and the one loop: input is read every frame, the world advances in fixed 1/60 s steps
-// (several in a slow frame, none in a fast one), and the renderer paints what is there. The game
-// moves between four screens: title, play, paused and game over.
+// Boot and the one loop: input is read every frame, the match advances in
+// fixed 1/60 s steps, and the renderer paints what is there. The game moves
+// between three screens: title, fight, and the KO screen after a match.
 //
-// ?seed=N fixes the falling pattern. ?shot=start|play|end (with &seed=N) stages that scene
-// instead of running the loop, paints it twice and sets window.__shotReady for a screenshot.
-import { BEST_KEY, LIVES, STEP } from './config.js';
-import { createRandom } from './random.js';
-import { createWorld, EVENT_HIT, EVENT_OVER } from './world.js';
-import { ACTION_CONFIRM, ACTION_PAUSE, createInput } from './input.js';
-import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+// ?shot=start|fight|ko stages that scene and paints exactly one frame, so a
+// screenshot is always the same picture.
+import { ARENA, FIGHTERS, ROUND } from './config.js';
+import { Input } from './input.js';
+import { STATE_IDLE, createFighter, resetFighter, updateFighter } from './fighters.js';
+import { makeEffects, resolveStrike, roundWinner, settleRound, updateEffects } from './combat.js';
+import { SCREEN_FIGHT, SCREEN_KO, SCREEN_TITLE, render } from './render.js';
+import { playBell, playBlock, playHit, playKick, playKo, playSpecial, unlockAudio } from './audio.js';
 import { stageShot } from './shots.js';
 
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
-const MAX_FRAME = 0.25;
-
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
-
 const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const world = createWorld(createRandom(seed));
-const renderer = createRenderer(canvas);
+const ctx = canvas.getContext('2d');
 
-function readBest() {
-  try {
-    return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
-  } catch {
-    return 0;
+function fitCanvas() {
+  const scale = Math.min(window.innerWidth / ARENA.width, window.innerHeight / ARENA.height);
+  canvas.width = Math.round(ARENA.width * scale);
+  canvas.height = Math.round(ARENA.height * scale);
+  canvas.style.width = `${canvas.width}px`;
+  canvas.style.height = `${canvas.height}px`;
+}
+
+const input = new Input();
+input.attach();
+
+const game = {
+  screen: SCREEN_TITLE,
+  p1: createFighter(FIGHTERS.ember, 420, 1),
+  p2: createFighter(FIGHTERS.tide, 860, -1),
+  round: 1,
+  wins: [0, 0],
+  timeLeft: ROUND.timeSeconds,
+  frame: 0,
+  phase: 'title',
+  phaseTimer: 0,
+  announce: null,
+  matchWinner: null,
+  effects: makeEffects(),
+  blink: true,
+};
+
+function startRound() {
+  resetFighter(game.p1, 420, 1);
+  resetFighter(game.p2, 860, -1);
+  game.timeLeft = ROUND.timeSeconds;
+  game.phase = 'intro';
+  game.phaseTimer = Math.round(ROUND.introSeconds * 60);
+  game.announce = `ROUND ${game.round}`;
+  game.effects = makeEffects();
+  playBell();
+}
+
+function startMatch() {
+  game.round = 1;
+  game.wins = [0, 0];
+  game.matchWinner = null;
+  game.screen = SCREEN_FIGHT;
+  startRound();
+}
+
+function endRound(winner) {
+  game.phase = 'end';
+  game.phaseTimer = Math.round(ROUND.endSeconds * 60);
+  // A round decided by the clock is a time-up, not a knockout.
+  game.announce = winner === 'draw' ? 'DRAW' : game.timeLeft <= 0 ? 'TIME UP' : 'K.O.';
+  if (winner !== 'draw') {
+    const loser = winner === game.p1 ? game.p2 : game.p1;
+    settleRound(winner, loser);
+    const index = winner === game.p1 ? 0 : 1;
+    game.wins[index] += 1;
+    playKo();
+  }
+  if (game.wins[0] >= ROUND.winsNeeded || game.wins[1] >= ROUND.winsNeeded) {
+    game.matchWinner = game.wins[0] > game.wins[1] ? game.p1 : game.p2;
   }
 }
 
-function saveBest(value) {
-  try {
-    window.localStorage.setItem(BEST_KEY, String(value));
-  } catch {
-    // Storage can be off (private windows): the best score then lasts this visit only.
-  }
-}
-
-function runShot(name) {
-  const scene = stageShot(name, world);
-  let painted = 0;
-  function paint() {
-    renderer.draw(world.state, scene.screen, scene.best);
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
-  }
-  requestAnimationFrame(paint);
-}
-
-function runGame() {
-  const input = createInput(canvas);
-  let screen = SCREEN_TITLE;
-  let best = readBest();
-  let accumulator = 0;
-  let last = performance.now();
-
-  // Screen readers (and anyone watching the page's text) hear the screen changes and each hit.
-  function announce(message) {
-    status.textContent = message;
+function stepFight() {
+  // Hitstop freezes both fighters for a few frames after a clean hit — the
+  // frame the punch lands in is felt, not just seen.
+  if (game.effects.hitstop > 0) {
+    game.effects.hitstop -= 1;
+    updateEffects(game.effects);
+    return;
   }
 
-  function startGame() {
-    world.reset();
-    accumulator = 0;
-    screen = SCREEN_PLAY;
-    announce(`Playing. ${LIVES} lives.`);
-  }
-
-  function endGame() {
-    screen = SCREEN_OVER;
-    if (world.state.score > best) {
-      best = world.state.score;
-      saveBest(best);
+  if (game.phase === 'intro') {
+    game.phaseTimer -= 1;
+    if (game.phaseTimer <= 0) {
+      game.phase = 'fight';
+      game.announce = 'FIGHT!';
+      game.phaseTimer = 30;
     }
-    announce(`Game over. Score ${world.state.score}. Best ${best}.`);
+    return;
   }
-
-  function handleActions() {
-    const actions = input.takeActions();
-    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) startGame();
-    else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
-      screen = SCREEN_PLAY;
-      announce('Playing.');
-    }
-  }
-
-  function step() {
-    if (screen === SCREEN_TITLE) {
-      world.step(STEP, 0, true);
-      return;
-    }
-    const events = world.step(STEP, input.direction(), false);
-    if (events & EVENT_OVER) endGame();
-    else if (events & EVENT_HIT) announce(world.state.lives === 1 ? 'Hit. 1 life left.' : `Hit. ${world.state.lives} lives left.`);
-  }
-
-  function frame(now) {
-    requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
-    last = now;
-    handleActions();
-    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
-      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
-        step();
-        accumulator -= STEP;
+  if (game.phase === 'end') {
+    game.phaseTimer -= 1;
+    updateEffects(game.effects);
+    if (game.phaseTimer <= 0) {
+      game.announce = null;
+      if (game.matchWinner) {
+        game.screen = SCREEN_KO;
+        game.phase = 'over';
+      } else {
+        game.round += 1;
+        startRound();
       }
-    } else {
-      accumulator = 0;
     }
-    renderer.draw(world.state, screen, best);
+    return;
+  }
+  if (game.phase === 'over') {
+    updateEffects(game.effects);
+    return;
   }
 
-  // Leaving the tab pauses a running game rather than letting blocks fall unseen.
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    }
-  });
+  game.frame += 1;
+  if (game.frame % 60 === 0) game.timeLeft -= 1;
+  if (game.phaseTimer > 0) {
+    game.phaseTimer -= 1;
+    if (game.phaseTimer === 0) game.announce = null;
+  }
 
-  announce('Block Dodger. Press Space or click to start.');
-  requestAnimationFrame(frame);
+  input.poll();
+  updateFighter(game.p1, input.p1, game.p2);
+  updateFighter(game.p2, input.p2, game.p1);
+
+  const first = resolveStrike(game.p1, game.p2, game.effects);
+  const second = resolveStrike(game.p2, game.p1, game.effects);
+  const landed = first === 'hit' || second === 'hit';
+  const blocked = first === 'block' || second === 'block';
+  if (landed) {
+    if (game.p1.move === 'kick' || game.p2.move === 'kick') playKick();
+    else if (game.p1.move === 'special' || game.p2.move === 'special') playSpecial();
+    else playHit();
+  } else if (blocked) {
+    playBlock();
+  }
+
+  updateEffects(game.effects);
+
+  const winner = roundWinner(game.p1, game.p2, game.timeLeft);
+  if (winner) endRound(winner);
 }
 
-if (shot) runShot(shot);
-else runGame();
+function drawFrame() {
+  const scale = canvas.width / ARENA.width;
+  ctx.setTransform(scale, 0, 0, scale, 0, 0);
+  ctx.clearRect(0, 0, ARENA.width, ARENA.height);
+  render(ctx, game);
+}
+
+function loop() {
+  game.blink = Math.floor(performance.now() / 500) % 2 === 0;
+
+  if (game.screen === SCREEN_TITLE) {
+    input.poll();
+    if (input.takeConfirm()) {
+      unlockAudio();
+      startMatch();
+    }
+  } else if (game.screen === SCREEN_FIGHT) {
+    if (input.takeRestart()) startMatch();
+    stepFight();
+  } else if (game.screen === SCREEN_KO) {
+    input.poll();
+    if (input.takeRestart() || input.takeConfirm()) {
+      unlockAudio();
+      startMatch();
+    }
+  }
+
+  drawFrame();
+  requestAnimationFrame(loop);
+}
+
+function boot() {
+  fitCanvas();
+  window.addEventListener('resize', fitCanvas);
+  const params = new URLSearchParams(window.location.search);
+  const shot = params.get('shot');
+  if (shot) {
+    // A staged screenshot: set the scene, paint one frame, and stop. No
+    // loop, no input, no sound — the picture is deterministic.
+    game.screen = stageShot(shot, game);
+    game.blink = true;
+    drawFrame();
+    return;
+  }
+  requestAnimationFrame(loop);
+}
+
+boot();
